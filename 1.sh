@@ -13,7 +13,7 @@ fi
 
 DOMAIN="freeforum24.pp.ua"
 WEB_ROOT="/var/www/$DOMAIN/html"
-PHP_VER="8.3"
+PHP_VER="8.4"
 PHP_SOCK="/run/php/php${PHP_VER}-fpm.sock"
 FTP_USER="ftpuser"
 MYSQL_DB="xenforo_db"
@@ -25,8 +25,6 @@ echo -e "${YELLOW}Генерация случайных паролей (без �
 MYSQL_PASS=$(tr -dc 'A-Za-z0-9' </dev/urandom | head -c 20)
 FTP_PASS=$(tr -dc 'A-Za-z0-9' </dev/urandom | head -c 16)
 XENFORO_ADMIN_PASS=$(tr -dc 'A-Za-z0-9' </dev/urandom | head -c 16)
-WEBMIN_USER="webadmin"
-WEBMIN_PASS=$(tr -dc 'A-Za-z0-9' </dev/urandom | head -c 20)
 XENFORO_ADMIN_USER="admin"
 XENFORO_ADMIN_EMAIL="admin@${DOMAIN}"
 XENFORO_BOARD_TITLE="My XenForo Forum"
@@ -61,62 +59,14 @@ apt-get update -y
 MAIL_FROM="notification@${DOMAIN}"
 echo "postfix postfix/main_mailer_type select Internet Site" | debconf-set-selections
 echo "postfix postfix/mailname string ${DOMAIN}" | debconf-set-selections
-apt-get install -y postfix opendkim opendkim-tools
+apt-get install -y postfix
 printf '%s\n' "${DOMAIN}" > /etc/mailname
-
-# DKIM-подпись для исходящих писем
-DKIM_SELECTOR="notification"
-DKIM_KEY_DIR="/etc/opendkim/keys/${DOMAIN}"
-mkdir -p "$DKIM_KEY_DIR"
-opendkim-genkey -b 2048 -d "$DOMAIN" -D "$DKIM_KEY_DIR" -s "$DKIM_SELECTOR"
-chown -R opendkim:opendkim /etc/opendkim/keys
-chmod 600 "$DKIM_KEY_DIR/${DKIM_SELECTOR}.private"
-cat > /etc/opendkim.conf <<OPENDKIM_CONF
-Syslog yes
-UMask 002
-Canonicalization relaxed/simple
-Mode sv
-SubDomains no
-AutoRestart yes
-AutoRestartRate 10/1h
-Background yes
-DNSTimeout 5
-SignatureAlgorithm rsa-sha256
-Socket inet:8891@127.0.0.1
-PidFile /run/opendkim/opendkim.pid
-KeyTable refile:/etc/opendkim/key.table
-SigningTable refile:/etc/opendkim/signing.table
-ExternalIgnoreList refile:/etc/opendkim/trusted.hosts
-InternalHosts refile:/etc/opendkim/trusted.hosts
-OPENDKIM_CONF
-cat > /etc/opendkim/key.table <<OPENDKIM_KEY
-${DKIM_SELECTOR}._domainkey.${DOMAIN} ${DOMAIN}:${DKIM_SELECTOR}:${DKIM_KEY_DIR}/${DKIM_SELECTOR}.private
-OPENDKIM_KEY
-cat > /etc/opendkim/signing.table <<OPENDKIM_SIGNING
-*@${DOMAIN} ${DKIM_SELECTOR}._domainkey.${DOMAIN}
-OPENDKIM_SIGNING
-cat > /etc/opendkim/trusted.hosts <<OPENDKIM_HOSTS
-127.0.0.1
-localhost
-${DOMAIN}
-mail.${DOMAIN}
-OPENDKIM_HOSTS
-chown opendkim:opendkim /etc/opendkim/key.table /etc/opendkim/signing.table /etc/opendkim/trusted.hosts
-
-# Postfix принимает письма от XenForo локально, затем напрямую доставляет их на MX получателя
 postconf -e "myhostname = mail.${DOMAIN}"
 postconf -e "myorigin = ${DOMAIN}"
 postconf -e "inet_interfaces = loopback-only"
 postconf -e "mydestination = localhost"
-postconf -e "relayhost ="
-postconf -e "smtp_helo_name = mail.${DOMAIN}"
-postconf -e "smtp_tls_security_level = may"
 postconf -e "smtpd_relay_restrictions = permit_mynetworks,reject_unauth_destination"
-postconf -e "non_smtpd_milters = inet:127.0.0.1:8891"
-postconf -e "smtpd_milters = inet:127.0.0.1:8891"
-postconf -e "milter_default_action = tempfail"
-postconf -e "milter_protocol = 6"
-systemctl enable --now opendkim postfix
+systemctl enable --now postfix
 
 
 # ==========================================================
@@ -309,29 +259,6 @@ NGINX_CONF
 rm -f /etc/nginx/sites-enabled/default
 ln -sf /etc/nginx/sites-available/${DOMAIN} /etc/nginx/sites-enabled/
 
-# HTTPS сертификат Let's Encrypt для XenForo
-CERTBOT_EMAIL="${CERTBOT_EMAIL:-${XENFORO_ADMIN_EMAIL}}"
-apt-get install -y certbot python3-certbot-nginx
-nginx -t
-systemctl enable --now nginx
-certbot --nginx --non-interactive --agree-tos --no-eff-email --email "$CERTBOT_EMAIL" --redirect -d "$DOMAIN"
-systemctl enable --now certbot.timer 2>/dev/null || true
-
-# Используем тот же проверенный сертификат для Webmin
-sed -i -E '/^(keyfile|certfile|extracas)=/d' /etc/webmin/miniserv.conf
-cat >> /etc/webmin/miniserv.conf <<WEBMIN_SSL
-keyfile=/etc/letsencrypt/live/${DOMAIN}/privkey.pem
-certfile=/etc/letsencrypt/live/${DOMAIN}/fullchain.pem
-WEBMIN_SSL
-mkdir -p /etc/letsencrypt/renewal-hooks/deploy
-cat > /etc/letsencrypt/renewal-hooks/deploy/reload-web-services <<'RENEW_HOOK'
-#!/bin/sh
-systemctl reload nginx
-systemctl restart webmin
-RENEW_HOOK
-chmod 750 /etc/letsencrypt/renewal-hooks/deploy/reload-web-services
-systemctl restart webmin
-
 # ==========================================================
 #  9. vsftpd + пассивный режим
 # ==========================================================
@@ -392,26 +319,12 @@ fi
 # ==========================================================
 #  10. phpMyAdmin + iptables NAT + Firewall
 # ==========================================================
-echo -e "\n${YELLOW}[10/11] Установка phpMyAdmin, Webmin и настройка Firewall...${NC}"
+echo -e "\n${YELLOW}[10/11] Установка phpMyAdmin и настройка Firewall...${NC}"
 debconf-set-selections <<< "phpmyadmin phpmyadmin/mysql/admin-pass password ${MYSQL_PASS}"
 debconf-set-selections <<< "phpmyadmin phpmyadmin/mysql/app-pass password ${MYSQL_PASS}"
 debconf-set-selections <<< "phpmyadmin phpmyadmin/dbconfig-install boolean true"
 debconf-set-selections <<< "phpmyadmin phpmyadmin/reconfigure-webserver multiselect none"
 apt-get install -y phpmyadmin
-
-# Webmin: веб-управление сервером и службами
-WEBMIN_SETUP="/tmp/webmin-setup-repo.sh"
-wget -qO "$WEBMIN_SETUP" https://raw.githubusercontent.com/webmin/webmin/master/webmin-setup-repo.sh
-sh "$WEBMIN_SETUP"
-rm -f "$WEBMIN_SETUP"
-apt-get update -y
-apt-get install -y --install-recommends webmin
-if ! id "$WEBMIN_USER" >/dev/null 2>&1; then
-    useradd --create-home --shell /bin/bash "$WEBMIN_USER"
-fi
-echo "${WEBMIN_USER}:${WEBMIN_PASS}" | chpasswd
-usermod -aG sudo "$WEBMIN_USER"
-systemctl enable --now webmin
 
 ln -sf /usr/share/phpmyadmin ${WEB_ROOT}/phpmyadmin
 
@@ -421,28 +334,7 @@ modprobe nf_nat_ftp 2>/dev/null || true
 echo "nf_conntrack_ftp" > /etc/modules-load.d/ftp.conf
 echo "nf_nat_ftp" >> /etc/modules-load.d/ftp.conf 2>/dev/null || true
 
-PUBLIC_IP=$(curl -4fsS --max-time 15 https://api.ipify.org)
-
-# DNS-записи для интернет-доставки: SPF, DKIM, DMARC и hostname для PTR
-MAIL_DNS_FILE="/var/www/${DOMAIN}/mail_dns_records_${DOMAIN}.txt"
-cat > "$MAIL_DNS_FILE" <<MAIL_DNS
-DNS-записи для исходящей почты ${DOMAIN}
-
-A     mail.${DOMAIN}              ${PUBLIC_IP}
-TXT   @                            "v=spf1 ip4:${PUBLIC_IP} -all"
-TXT   _dmarc                      "v=DMARC1; p=none"
-
-DKIM TXT-запись (добавьте owner и value из следующего блока):
-MAIL_DNS
-cat "$DKIM_KEY_DIR/${DKIM_SELECTOR}.txt" >> "$MAIL_DNS_FILE"
-cat >> "$MAIL_DNS_FILE" <<MAIL_DNS
-
-Reverse DNS (PTR): настройте у хостинг-провайдера ${PUBLIC_IP} -> mail.${DOMAIN}
-Исходящий TCP-порт 25 должен быть разрешён хостинг-провайдером.
-Если SPF уже существует, объедините этот IP в существующую SPF-запись, не создавайте вторую.
-Входящие почтовые ящики этим скриптом не создаются.
-MAIL_DNS
-chmod 600 "$MAIL_DNS_FILE"
+PUBLIC_IP=$(curl -s https://api.ipify.org 2>/dev/null || echo "$DOMAIN")
 
 iptables -t nat -A POSTROUTING -o $EXT_IF -p tcp --sport 20:21 -j SNAT --to-source $PUBLIC_IP 2>/dev/null || true
 iptables -t nat -A POSTROUTING -o $EXT_IF -p tcp --dport ${PASV_MIN}:${PASV_MAX} -j SNAT --to-source $PUBLIC_IP 2>/dev/null || true
@@ -453,7 +345,6 @@ if command -v ufw &> /dev/null; then
     ufw allow 20/tcp
     ufw allow 21/tcp
     ufw allow 22/tcp
-    ufw allow 10000/tcp
     ufw allow 3306/tcp
     ufw allow ${PASV_MIN}:${PASV_MAX}/tcp
     ufw --force enable 2>/dev/null || true
@@ -465,12 +356,12 @@ netfilter-persistent save 2>/dev/null || true
 # ==========================================================
 echo -e "\n${YELLOW}[11/11] Проверка и запуск служб...${NC}"
 nginx -t
-systemctl restart php${PHP_VER}-fpm nginx mariadb redis-server vsftpd postfix opendkim webmin
-systemctl enable php${PHP_VER}-fpm nginx mariadb redis-server vsftpd postfix opendkim webmin
+systemctl restart php${PHP_VER}-fpm nginx mariadb redis-server vsftpd
+systemctl enable php${PHP_VER}-fpm nginx mariadb redis-server vsftpd
 
 echo -e "\n${YELLOW}⚠ Автоустановка через CLI не поддерживается в этой сборке XenForo.${NC}"
 echo -e "${YELLOW}Используйте веб-установщик (это займет 1 минуту):${NC}"
-echo -e "${YELLOW}  1. Откройте в браузере: https://${DOMAIN}/install/ (рекомендуется режим инкогнито)${NC}"
+echo -e "${YELLOW}  1. Откройте в браузере: http://${DOMAIN}/install/ (рекомендуется режим инкогнито)${NC}"
 echo -e "${YELLOW}  2. Нажмите 'Use these values' (данные БД и Redis уже подставлены из config.php)${NC}"
 echo -e "${YELLOW}  3. На шаге создания администратора введите:${NC}"
 echo -e "${YELLOW}     - User name: ${XENFORO_ADMIN_USER}${NC}"
@@ -481,10 +372,8 @@ echo -e "${YELLOW}  5. В Admin CP откройте Options → Email options:${
 echo -e "${YELLOW}     - Email transport method: PHP built-in mail${NC}"
 echo -e "${YELLOW}     - Default email address: ${MAIL_FROM}${NC}"
 echo -e "${YELLOW}     - Default email sender name: ${XENFORO_BOARD_TITLE}${NC}"
-echo -e "${YELLOW}  6. Панель управления сервером: https://${DOMAIN}:10000 (пользователь ${WEBMIN_USER})${NC}"
-echo -e "${YELLOW}     Для входа используйте пароль Webmin из файла с данными доступа.${NC}"
-echo -e "${YELLOW}  7. Добавьте DNS-записи из файла ${MAIL_DNS_FILE}${NC}"
-echo -e "${YELLOW}     и настройте PTR ${PUBLIC_IP} → mail.${DOMAIN} у хостера; исходящий TCP/25 должен быть открыт.${NC}"
+echo -e "${YELLOW}  6. Для доставки во внешние почтовые ящики настройте DNS SPF, DKIM и DMARC${NC}"
+echo -e "${YELLOW}     и PTR для IP сервера у DNS-провайдера/хостера; проверьте, что исходящий порт 25 открыт.${NC}"
 
 # ==========================================================
 #  Итог - СОХРАНЯЕМ ПАРОЛИ В ФАЙЛ
@@ -500,22 +389,7 @@ cat > "$CREDENTIALS_FILE" <<EOF
 Сервер        : ${DOMAIN}
 Local IP      : ${LOCAL_IP}
 Public IP     : ${PUBLIC_IP}
-Стек          : Nginx + PHP-FPM + Redis + MariaDB + Postfix + OpenDKIM + Webmin
-
-┌────────────────────────────────────────────────────────────┐
-│ 🛠️  WEBMIN
-└────────────────────────────────────────────────────────────┘
-URL          : https://${DOMAIN}:10000
-Пользователь : ${WEBMIN_USER}
-Пароль       : ${WEBMIN_PASS}
-TLS          : Let's Encrypt (общий сертификат домена)
-
-┌────────────────────────────────────────────────────────────┐
-│ 🔒 HTTPS / LET'S ENCRYPT
-└────────────────────────────────────────────────────────────┘
-Сайт         : https://${DOMAIN}
-Сертификат   : автоматическое продление через certbot.timer
-Уведомления  : ${CERTBOT_EMAIL}
+Стек          : Nginx + PHP-FPM + Redis + MariaDB
 
 ┌────────────────────────────────────────────────────────────┐
 │ 🗄️  MYSQL / MARIADB
@@ -536,24 +410,14 @@ TLS          : Let's Encrypt (общий сертификат домена)
 ┌────────────────────────────────────────────────────────────┐
 │ 📊 PHPMYADMIN
 └────────────────────────────────────────────────────────────┘
-URL          : https://${DOMAIN}/phpmyadmin
+URL          : http://${DOMAIN}/phpmyadmin
 Пользователь : ${MYSQL_USER}
 Пароль       : ${MYSQL_PASS}
 
 ┌────────────────────────────────────────────────────────────┐
-│ ✉️  ПОЧТА
-└────────────────────────────────────────────────────────────┘
-Адрес        : ${MAIL_FROM}
-Доставка     : Postfix напрямую на MX серверов получателей (TCP/25)
-Подпись      : DKIM, selector ${DKIM_SELECTOR}
-Передача XF  : PHP mail → Postfix через 127.0.0.1
-DNS/PTR      : записи добавлены ниже; PTR задаётся у хостера
-Входящая почта и ящик : не настраиваются
-
-┌────────────────────────────────────────────────────────────┐
 │ 🌐 XENFORO
 └────────────────────────────────────────────────────────────┘
-URL          : https://${DOMAIN}
+URL          : http://${DOMAIN}
 Admin User   : ${XENFORO_ADMIN_USER}
 Admin Pass   : ${XENFORO_ADMIN_PASS}
 Admin Email  : ${XENFORO_ADMIN_EMAIL}
@@ -578,7 +442,6 @@ Passive ports: ${PASV_MIN}-${PASV_MAX}
 ==============================================================
 EOF
 
-cat "$MAIL_DNS_FILE" >> "$CREDENTIALS_FILE"
 chmod 600 "$CREDENTIALS_FILE"
 
 # ==========================================================
@@ -586,14 +449,14 @@ chmod 600 "$CREDENTIALS_FILE"
 # ==========================================================
 echo ""
 echo -e "${GREEN}╔════════════════════════════════════════════════════════════╗${NC}"
-echo -e "${GREEN}║              ✅ УСТАНОВКА ЗАВЕРШЕНА     +                 ║${NC}"
+echo -e "${GREEN}║              ✅ УСТАНОВКА ЗАВЕРШЕНА                      ║${NC}"
 echo -e "${GREEN}╚════════════════════════════════════════════════════════════╝${NC}"
 echo ""
 echo -e "${YELLOW}🌐 САЙТ / XENFORO${NC}"
-echo -e "   URL: https://${DOMAIN}"
+echo -e "   URL: http://${DOMAIN}"
 echo ""
 echo -e "${YELLOW}📊 PHPMYADMIN${NC}"
-echo -e "   URL: https://${DOMAIN}/phpmyadmin"
+echo -e "   URL: http://${DOMAIN}/phpmyadmin"
 echo ""
 echo -e "${YELLOW}🗄️  MYSQL / MARIADB${NC}"
 echo -e "   Порт: 3306"
@@ -615,13 +478,8 @@ echo -e "   ├─ Пользователь : ${MYSQL_USER}"
 echo -e "   ├─ Пароль       : ${MYSQL_PASS}"
 echo -e "   └─ База данных  : ${MYSQL_DB}"
 echo ""
-echo -e "${YELLOW}🛠️  WEBMIN${NC}"
-echo -e "   ├─ URL          : https://${DOMAIN}:10000"
-echo -e "   ├─ Пользователь : ${WEBMIN_USER}"
-echo -e "   └─ Пароль       : ${WEBMIN_PASS}"
-echo ""
 echo -e "${YELLOW}🌐 XENFORO ADMIN${NC}"
-echo -e "   ├─ URL          : https://${DOMAIN}"
+echo -e "   ├─ URL          : http://${DOMAIN}"
 echo -e "   ├─ Пользователь : ${XENFORO_ADMIN_USER}"
 echo -e "   ├─ Пароль       : ${XENFORO_ADMIN_PASS}"
 echo -e "   └─ Email        : ${XENFORO_ADMIN_EMAIL}"
@@ -639,7 +497,7 @@ echo ""
 echo -e "${YELLOW}📝 ЕСЛИ CLI-УСТАНОВКА XENFORO НЕ ЗАВЕРШИЛАСЬ${NC}"
 echo ""
 echo -e "   ${GREEN}1.${NC} Откройте:"
-echo -e "      https://${DOMAIN}/install/"
+echo -e "      http://${DOMAIN}/install/"
 echo ""
 echo -e "   ${GREEN}2.${NC} Откройте страницу в режиме ИНКОГНИТО."
 echo ""
