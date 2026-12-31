@@ -358,23 +358,42 @@ if [ -z "${PUBLIC_IP}" ]; then
     exit 1
 fi
 DOMAIN_IPS=$(getent ahostsv4 "${DOMAIN}" | awk '{print $1}' | sort -u || true)
+DNS_PROXY_CONFIRMED=0
+
+confirm_proxy_origin() {
+    echo -e "${YELLOW}Публичный DNS отвечает адресом прокси/CDN: ${DOMAIN_IPS:-${WWW_IPS:-не найден}}.${NC}"
+    read -r -p "Включён Cloudflare/CDN и origin A-запись этого имени в панели указывает на ${PUBLIC_IP}? [y/N]: " PROXY_CONFIRM
+    case "${PROXY_CONFIRM}" in
+        y|Y|yes|YES)
+            DNS_PROXY_CONFIRMED=1
+            echo -e "${GREEN}Продолжаю через прокси. Certbot дополнительно проверит доступность сайта.${NC}"
+            ;;
+        *)
+            echo -e "${RED}Проверьте origin A-записи @ и www: обе должны указывать на ${PUBLIC_IP}.${NC}"
+            exit 1
+            ;;
+    esac
+}
+
 if ! printf '%s\n' "${DOMAIN_IPS}" | grep -Fxq "${PUBLIC_IP}"; then
-    echo -e "${RED}DNS домена пока не указывает на этот сервер.${NC}"
-    echo -e "${YELLOW}У DNS-провайдера создайте запись A: имя @, значение ${PUBLIC_IP}.${NC}"
-    echo -e "${YELLOW}Для www создайте A: имя www, значение ${PUBLIC_IP}.${NC}"
-    echo -e "${YELLOW}Дождитесь обновления DNS и запустите скрипт снова. Найдено для ${DOMAIN}: ${DOMAIN_IPS:-нет записей}.${NC}"
-    exit 1
+    echo -e "${YELLOW}DNS домена не показывает IP origin напрямую: ${DOMAIN_IPS:-нет записей}.${NC}"
+    confirm_proxy_origin
 fi
 
-echo -e "${GREEN}DNS ${DOMAIN} → ${PUBLIC_IP} подтверждён.${NC}"
+if [ "${DNS_PROXY_CONFIRMED}" -eq 0 ]; then
+    echo -e "${GREEN}DNS ${DOMAIN} → ${PUBLIC_IP} подтверждён напрямую.${NC}"
+else
+    echo -e "${GREEN}Прокси/CDN подтверждён; origin A-запись должна быть ${PUBLIC_IP}.${NC}"
+fi
 echo -e "${YELLOW}Почтовые MX, SPF и DKIM записи настройте у DNS-провайдера, используя значения SMTP/почтового сервиса. Не меняйте MX без инструкций провайдера.${NC}"
 
 CERTBOT_DOMAINS=(-d "${DOMAIN}")
 WWW_IPS=$(getent ahostsv4 "www.${DOMAIN}" | awk '{print $1}' | sort -u || true)
 if [ -n "${WWW_IPS}" ]; then
-    if ! printf '%s\n' "${WWW_IPS}" | grep -Fxq "${PUBLIC_IP}"; then
-        echo -e "${RED}www.${DOMAIN} указывает не на этот сервер. Исправьте A запись www на ${PUBLIC_IP}.${NC}"
-        exit 1
+    if ! printf '%s\n' "${WWW_IPS}" | grep -Fxq "${PUBLIC_IP}" && [ "${DNS_PROXY_CONFIRMED}" -eq 0 ]; then
+        DOMAIN_IPS="${WWW_IPS}"
+        echo -e "${YELLOW}DNS www.${DOMAIN} не показывает IP origin напрямую: ${WWW_IPS}.${NC}"
+        confirm_proxy_origin
     fi
     CERTBOT_DOMAINS+=(-d "www.${DOMAIN}")
 else
