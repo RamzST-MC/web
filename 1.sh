@@ -28,6 +28,10 @@ FTP_PASS=$(tr -dc 'A-Za-z0-9' </dev/urandom | head -c 16)
 XENFORO_ADMIN_PASS=$(tr -dc 'A-Za-z0-9' </dev/urandom | head -c 16)
 XENFORO_ADMIN_USER="admin"
 XENFORO_ADMIN_EMAIL="notification@freeforum24.pp.ua"
+MAILBOX_USER="notification"
+MAILBOX_EMAIL="notification@freeforum24.pp.ua"
+MAILBOX_PASS=$(tr -dc 'A-Za-z0-9' </dev/urandom | head -c 24)
+ROUNDCUBE_DES_KEY=$(tr -dc 'A-Fa-f0-9' </dev/urandom | head -c 24)
 XENFORO_BOARD_TITLE="My XenForo Forum"
 
 echo -e "${GREEN}Пароли сгенерированы.${NC}"
@@ -52,14 +56,17 @@ apt-get --fix-broken install -y
 #  2. Базовые пакеты
 # ==========================================================
 echo -e "\n${YELLOW}[2/13] Подготовка окружения...${NC}"
-apt-get install -y software-properties-common curl gnupg2 ca-certificates lsb-release iptables iptables-persistent unzip wget git certbot python3-certbot-nginx postfix libsasl2-modules
+apt-get install -y software-properties-common curl gnupg2 ca-certificates lsb-release iptables iptables-persistent unzip wget git certbot python3-certbot-nginx python3-certbot-dns-cloudflare postfix opendkim opendkim-tools python3
 add-apt-repository -y ppa:ondrej/php
 apt-get update -y
 
 # ==========================================================
 #  3. Установка стека (Nginx, PHP, Redis, MariaDB)
 # ==========================================================
-echo -e "\n${YELLOW}[3/13] Установка Nginx, PHP ${PHP_VER}-FPM, Redis, MariaDB...${NC}"
+echo -e "\n${YELLOW}[3/13] Установка Nginx, PHP ${PHP_VER}-FPM, Redis, MariaDB и почтовых служб...${NC}"
+echo "roundcube-core roundcube/dbconfig-install boolean true" | debconf-set-selections
+echo "roundcube-core roundcube/database-type select sqlite3" | debconf-set-selections
+echo "roundcube-core roundcube/reconfigure-webserver multiselect none" | debconf-set-selections
 apt-get install -y \
 nginx \
 redis-server \
@@ -78,7 +85,11 @@ php${PHP_VER}-readline \
 php${PHP_VER}-soap \
 php${PHP_VER}-bcmath \
 php${PHP_VER}-redis \
-php${PHP_VER}-imagick
+php${PHP_VER}-imagick \
+php${PHP_VER}-sqlite3 \
+dovecot-imapd \
+roundcube-core \
+roundcube-sqlite3
 
 echo -e "${GREEN}Стек успешно установлен.${NC}"
 php${PHP_VER} -v | head -n 1
@@ -212,7 +223,7 @@ server {
     location ~* /(composer\.json|composer\.lock|phpunit\.xml|\.git) {
         deny all;
     }
-    location ~ /\. {
+    location ~ /\.(?!well-known/acme-challenge/) {
         deny all;
         access_log off;
         log_not_found off;
@@ -332,6 +343,8 @@ if command -v ufw &> /dev/null; then
     ufw allow 20/tcp
     ufw allow 21/tcp
     ufw allow 22/tcp
+    ufw allow 25/tcp
+    ufw allow 993/tcp
     ufw allow 3306/tcp
     ufw allow ${PASV_MIN}:${PASV_MAX}/tcp
     ufw --force enable 2>/dev/null || true
@@ -403,48 +416,196 @@ certbot --nginx --non-interactive --agree-tos --redirect \
     --email "${CERTBOT_EMAIL}" "${CERTBOT_DOMAINS[@]}"
 
 # ==========================================================
-#  12. SMTP relay для исходящей почты XenForo
+#  12. Собственный исходящий SMTP + DKIM
 # ==========================================================
-echo -e "\n${YELLOW}[12/13] Настройка SMTP relay для отправки почты...${NC}"
-read -r -p "SMTP сервер провайдера (например smtp.example.com; пусто — пропустить): " SMTP_HOST
-if [ -n "${SMTP_HOST}" ]; then
-    read -r -p "SMTP порт [587]: " SMTP_PORT
-    SMTP_PORT=${SMTP_PORT:-587}
-    read -r -p "SMTP логин [notification@freeforum24.pp.ua]: " SMTP_USER
-    SMTP_USER=${SMTP_USER:-notification@freeforum24.pp.ua}
-    read -r -s -p "SMTP пароль или пароль приложения: " SMTP_PASS
-    echo
-    if [ -z "${SMTP_USER}" ] || [ -z "${SMTP_PASS}" ]; then
-        echo -e "${RED}Для SMTP relay нужны логин и пароль.${NC}"
+echo -e "\n${YELLOW}[12/13] Настройка собственной отправки почты...${NC}"
+MAIL_DOMAIN="freeforum24.pp.ua"
+MAIL_HOSTNAME="mail.${MAIL_DOMAIN}"
+DKIM_SELECTOR="mail"
+
+if id "${MAILBOX_USER}" >/dev/null 2>&1; then
+    echo "${MAILBOX_USER}:${MAILBOX_PASS}" | chpasswd
+else
+    useradd --create-home --shell /usr/sbin/nologin "${MAILBOX_USER}"
+    echo "${MAILBOX_USER}:${MAILBOX_PASS}" | chpasswd
+fi
+install -d -o "${MAILBOX_USER}" -g "${MAILBOX_USER}" "/home/${MAILBOX_USER}/Maildir/cur" "/home/${MAILBOX_USER}/Maildir/new" "/home/${MAILBOX_USER}/Maildir/tmp"
+DKIM_DIR="/etc/opendkim/keys/${MAIL_DOMAIN}"
+mkdir -p "${DKIM_DIR}"
+if [ ! -s "${DKIM_DIR}/${DKIM_SELECTOR}.private" ]; then
+    opendkim-genkey -b 2048 -d "${MAIL_DOMAIN}" -s "${DKIM_SELECTOR}" -D "${DKIM_DIR}"
+fi
+chown -R opendkim:opendkim /etc/opendkim/keys
+chmod 750 /etc/opendkim/keys "${DKIM_DIR}"
+chmod 600 "${DKIM_DIR}/${DKIM_SELECTOR}.private"
+
+cat > /etc/opendkim.conf <<EOF
+Syslog yes
+UMask 007
+Mode sv
+Canonicalization relaxed/simple
+UserID opendkim:opendkim
+Socket inet:8891@127.0.0.1
+KeyTable file:/etc/opendkim/key.table
+SigningTable refile:/etc/opendkim/signing.table
+InternalHosts refile:/etc/opendkim/trusted.hosts
+ExternalIgnoreList refile:/etc/opendkim/trusted.hosts
+EOF
+cat > /etc/opendkim/key.table <<EOF
+${DKIM_SELECTOR}._domainkey.${MAIL_DOMAIN} ${MAIL_DOMAIN}:${DKIM_SELECTOR}:${DKIM_DIR}/${DKIM_SELECTOR}.private
+EOF
+cat > /etc/opendkim/signing.table <<EOF
+*@${MAIL_DOMAIN} ${DKIM_SELECTOR}._domainkey.${MAIL_DOMAIN}
+EOF
+cat > /etc/opendkim/trusted.hosts <<EOF
+127.0.0.1
+localhost
+EOF
+chown root:opendkim /etc/opendkim.conf /etc/opendkim/key.table /etc/opendkim/signing.table /etc/opendkim/trusted.hosts
+chmod 640 /etc/opendkim.conf /etc/opendkim/key.table /etc/opendkim/signing.table /etc/opendkim/trusted.hosts
+if grep -q '^SOCKET=' /etc/default/opendkim; then
+    sed -i 's|^SOCKET=.*|SOCKET="inet:8891@127.0.0.1"|' /etc/default/opendkim
+else
+    echo 'SOCKET="inet:8891@127.0.0.1"' >> /etc/default/opendkim
+fi
+
+postconf -e "myhostname = ${MAIL_HOSTNAME}"
+postconf -e "myorigin = ${MAIL_DOMAIN}"
+postconf -e "mydestination = ${MAIL_DOMAIN}, ${MAIL_HOSTNAME}, localhost.${MAIL_DOMAIN}, localhost"
+postconf -e "home_mailbox = Maildir/"
+postconf -e "smtpd_relay_restrictions = permit_mynetworks,reject_unauth_destination"
+postconf -e "smtpd_recipient_restrictions = permit_mynetworks,reject_unauth_destination"
+postconf -e "smtpd_tls_security_level = may"
+postconf -e "relayhost ="
+postconf -e "smtp_sasl_auth_enable = no"
+postconf -e "smtp_tls_security_level = may"
+postconf -e "inet_interfaces = all"
+postconf -e "milter_default_action = accept"
+postconf -e "non_smtpd_milters = inet:127.0.0.1:8891"
+postconf -e "smtpd_milters = inet:127.0.0.1:8891"
+systemctl enable --now opendkim postfix
+systemctl restart opendkim postfix
+
+DKIM_VALUE=$(grep -o '"[^"]*"' "${DKIM_DIR}/${DKIM_SELECTOR}.txt" | sed 's/^"//;s/"$//' | tr -d '\n')
+DNS_MX_RECORD="10 mail.${MAIL_DOMAIN}"
+DNS_SPF_RECORD="v=spf1 ip4:${PUBLIC_IP} -all"
+DNS_DKIM_RECORD="${DKIM_SELECTOR}._domainkey.${MAIL_DOMAIN} TXT ${DKIM_VALUE}"
+DNS_DMARC_RECORD="v=DMARC1; p=none; rua=mailto:notification@freeforum24.pp.ua"
+
+echo -e "${GREEN}Postfix отправляет напрямую; DKIM создан и подключён.${NC}"
+echo -e "${YELLOW}Проверьте исходящий TCP/25 и PTR: ${PUBLIC_IP} → ${MAIL_HOSTNAME}.${NC}"
+read -r -s -p "Cloudflare API token (Zone:Read + DNS:Edit): " CF_API_TOKEN
+echo
+if [ -z "${CF_API_TOKEN}" ]; then
+    echo -e "${RED}Для создания почтовых DNS-записей нужен Cloudflare API token.${NC}"
+    exit 1
+fi
+CF_CREDENTIALS_FILE="/root/.secrets/cloudflare-mail.ini"
+install -d -m 700 /root/.secrets
+printf 'dns_cloudflare_api_token = %s\n' "${CF_API_TOKEN}" > "${CF_CREDENTIALS_FILE}"
+chmod 600 "${CF_CREDENTIALS_FILE}"
+DNS_API_STATUS="не отправлены в Cloudflare"
+if [ -n "${CF_API_TOKEN}" ]; then
+    cf_call() {
+        local method="$1" endpoint="$2" body="${3:-}"
+        if [ -n "$body" ]; then
+            curl -sS --max-time 30 -X "$method" "https://api.cloudflare.com/client/v4${endpoint}" \
+                -H "Authorization: Bearer ${CF_API_TOKEN}" -H "Content-Type: application/json" --data "$body"
+        else
+            curl -sS --max-time 30 -X "$method" "https://api.cloudflare.com/client/v4${endpoint}" \
+                -H "Authorization: Bearer ${CF_API_TOKEN}" -H "Content-Type: application/json"
+        fi
+    }
+    cf_is_success() {
+        printf '%s' "$1" | python3 -c 'import json,sys; print("yes" if json.load(sys.stdin).get("success") else "no")'
+    }
+
+    ZONE_RESPONSE=$(cf_call GET "/zones?name=freeforum24.pp.ua&status=active")
+    if [ "$(cf_is_success "$ZONE_RESPONSE")" != "yes" ]; then
+        echo -e "${RED}Cloudflare API не принял token или не смог прочитать зону.${NC}"
+        exit 1
+    fi
+    CF_ZONE_ID=$(printf '%s' "$ZONE_RESPONSE" | python3 -c 'import json,sys; d=json.load(sys.stdin).get("result",[]); print(d[0].get("id","") if d else "")')
+    if [ -z "$CF_ZONE_ID" ]; then
+        echo -e "${RED}Зона freeforum24.pp.ua не найдена в Cloudflare.${NC}"
         exit 1
     fi
 
-    printf '[%s]:%s %s:%s\n' "${SMTP_HOST}" "${SMTP_PORT}" "${SMTP_USER}" "${SMTP_PASS}" > /etc/postfix/sasl_passwd
-    chmod 600 /etc/postfix/sasl_passwd
-    postmap hash:/etc/postfix/sasl_passwd
-    chmod 600 /etc/postfix/sasl_passwd.db
-    postconf -e "relayhost = [${SMTP_HOST}]:${SMTP_PORT}"
-    postconf -e "smtp_sasl_auth_enable = yes"
-    postconf -e "smtp_sasl_password_maps = hash:/etc/postfix/sasl_passwd"
-    postconf -e "smtp_sasl_security_options = noanonymous"
-    postconf -e "smtp_tls_security_level = encrypt"
-    postconf -e "smtp_tls_CAfile = /etc/ssl/certs/ca-certificates.crt"
-    postconf -e "inet_interfaces = loopback-only"
-    systemctl enable --now postfix
-    systemctl restart postfix
-    echo -e "${GREEN}SMTP relay настроен. Адрес отправителя XenForo: notification@freeforum24.pp.ua (Admin CP → Setup → Options → Email options).${NC}"
-else
-    echo -e "${YELLOW}SMTP relay пропущен: без SMTP провайдера сервер может не доставлять почту в интернет.${NC}"
+    cf_upsert_record() {
+        local type="$1" name="$2" content="$3" proxied="${4:-false}" match_prefix="${5:-}" priority="${6:-}"
+        local listing record_id payload response endpoint
+        listing=$(cf_call GET "/zones/${CF_ZONE_ID}/dns_records?type=${type}&name=${name}")
+        if [ "$(cf_is_success "$listing")" != "yes" ]; then
+            echo -e "${RED}Не удалось прочитать DNS запись $name из Cloudflare.${NC}"
+            return 1
+        fi
+        record_id=$(printf '%s' "$listing" | python3 -c 'import json,sys; d=json.load(sys.stdin).get("result",[]); p=sys.argv[1]; r=next((x for x in d if p and x.get("content","").startswith(p)), None) if p else (d[0] if d else None); print(r.get("id","") if r else "")' "$match_prefix")
+        payload=$(python3 -c 'import json,sys; d={"type":sys.argv[1],"name":sys.argv[2],"content":sys.argv[3],"ttl":1}; d["proxied"]=sys.argv[4]=="true" if d["type"] in ("A","AAAA","CNAME") else None; d={k:v for k,v in d.items() if v is not None}; d["priority"]=int(sys.argv[5]) if d["type"]=="MX" else d.get("priority"); d={k:v for k,v in d.items() if v is not None}; print(json.dumps(d))' "$type" "$name" "$content" "$proxied" "$priority")
+        if [ -n "$record_id" ]; then
+            endpoint="/zones/${CF_ZONE_ID}/dns_records/$record_id"
+            response=$(cf_call PUT "$endpoint" "$payload")
+        else
+            endpoint="/zones/${CF_ZONE_ID}/dns_records"
+            response=$(cf_call POST "$endpoint" "$payload")
+        fi
+        if [ "$(cf_is_success "$response")" != "yes" ]; then
+            echo -e "${RED}Cloudflare не создал/обновил $type $name.${NC}"
+            printf '%s\n' "$response" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("errors",[]))'
+            return 1
+        fi
+        echo -e "${GREEN}$type $name создана/обновлена.${NC}"
+    }
+
+    cf_upsert_record A "mail.freeforum24.pp.ua" "$PUBLIC_IP" false
+    cf_upsert_record MX "freeforum24.pp.ua" "mail.freeforum24.pp.ua" false "" 10
+    cf_upsert_record TXT "freeforum24.pp.ua" "$DNS_SPF_RECORD" false "v=spf1"
+    cf_upsert_record TXT "mail._domainkey.freeforum24.pp.ua" "$DKIM_VALUE" false
+    cf_upsert_record TXT "_dmarc.freeforum24.pp.ua" "$DNS_DMARC_RECORD" false
+    DNS_API_STATUS="A, MX, SPF, DKIM и DMARC созданы/обновлены через Cloudflare API"
+    unset CF_API_TOKEN
 fi
 
-echo -e "${YELLOW}Введите DNS записи из панели почтового провайдера для notification@freeforum24.pp.ua.${NC}"
-read -r -p "MX: приоритет и сервер [не указано]: " DNS_MX_RECORD
-DNS_MX_RECORD=${DNS_MX_RECORD:-не указано — взять у почтового провайдера}
-read -r -p "SPF TXT для @ [не указано]: " DNS_SPF_RECORD
-DNS_SPF_RECORD=${DNS_SPF_RECORD:-не указано — взять у почтового провайдера}
-read -r -p "DKIM TXT: имя/selector и значение [не указано]: " DNS_DKIM_RECORD
-DNS_DKIM_RECORD=${DNS_DKIM_RECORD:-не указано — взять у почтового провайдера}
-DNS_DMARC_RECORD="v=DMARC1; p=none; rua=mailto:notification@freeforum24.pp.ua"
+echo -e "${YELLOW}Выпуск TLS сертификата для IMAP и веб-почты...${NC}"
+certbot certonly --dns-cloudflare --dns-cloudflare-credentials "${CF_CREDENTIALS_FILE}" \
+    --dns-cloudflare-propagation-seconds 60 --non-interactive --agree-tos \
+    --email "${CERTBOT_EMAIL}" --cert-name "${MAIL_HOSTNAME}" \
+    --deploy-hook "systemctl reload dovecot postfix" -d "${MAIL_HOSTNAME}"
+
+MAIL_CERT_DIR="/etc/letsencrypt/live/${MAIL_HOSTNAME}"
+cat > /etc/dovecot/conf.d/99-local-mail.conf <<EOF
+protocols = imap
+mail_location = maildir:~/Maildir
+auth_username_format = %n
+auth_mechanisms = plain login
+disable_plaintext_auth = yes
+ssl = required
+ssl_min_protocol = TLSv1.2
+ssl_cert = <${MAIL_CERT_DIR}/fullchain.pem
+ssl_key = <${MAIL_CERT_DIR}/privkey.pem
+EOF
+postconf -e "smtpd_tls_cert_file = ${MAIL_CERT_DIR}/fullchain.pem"
+postconf -e "smtpd_tls_key_file = ${MAIL_CERT_DIR}/privkey.pem"
+postconf -e "smtpd_tls_auth_only = yes"
+systemctl enable --now dovecot
+systemctl restart dovecot postfix
+
+cat > /etc/roundcube/config.inc.php <<'EOF'
+<?php
+$config = [];
+include('/etc/roundcube/debian-db-roundcube.php');
+$config['product_name'] = 'freeforum24 Webmail';
+$config['imap_host'] = 'ssl://mail.freeforum24.pp.ua:993';
+$config['smtp_host'] = 'localhost:25';
+$config['smtp_user'] = '';
+$config['smtp_pass'] = '';
+$config['des_key'] = '__ROUNDCUBE_DES_KEY__';
+$config['enable_installer'] = false;
+EOF
+sed -i "s|__ROUNDCUBE_DES_KEY__|${ROUNDCUBE_DES_KEY}|" /etc/roundcube/config.inc.php
+chown root:www-data /etc/roundcube/config.inc.php
+chmod 640 /etc/roundcube/config.inc.php
+ln -sfn /var/lib/roundcube/public_html "${WEB_ROOT}/webmail"
+echo -e "${GREEN}Почтовый ящик ${MAILBOX_EMAIL} готов; веб-почта: https://${DOMAIN}/webmail/${NC}"
 
 # ==========================================================
 #  13. Перезапуск служб + ИНСТРУКЦИЯ ПО УСТАНОВКЕ
@@ -489,12 +650,23 @@ A     www     → ${PUBLIC_IP} (если используется www)
 ┌────────────────────────────────────────────────────────────┐
 │ ✉️ DNS ДЛЯ ПОЧТЫ notification@freeforum24.pp.ua
 └────────────────────────────────────────────────────────────┘
+A     mail    → ${PUBLIC_IP} (DNS only; SMTP host)
 MX    @       → ${DNS_MX_RECORD}
 TXT   @ SPF   → ${DNS_SPF_RECORD}
 TXT   DKIM    → ${DNS_DKIM_RECORD}
 TXT   _dmarc  → ${DNS_DMARC_RECORD}
-Примечание: MX, SPF и DKIM добавьте у DNS-провайдера, значения
-MX/SPF/DKIM нужно взять в панели почтового сервиса.
+Cloudflare   : ${DNS_API_STATUS}
+PTR           : ${PUBLIC_IP} → mail.freeforum24.pp.ua (задаётся у хостера сервера)
+MX направляет входящую почту на этот сервер; mailbox доступен по IMAP TLS 993.
+
+┌────────────────────────────────────────────────────────────┐
+│ ✉️ ПОЧТОВЫЙ ЯЩИК
+└────────────────────────────────────────────────────────────┘
+Адрес        : ${MAILBOX_EMAIL}
+Пароль       : ${MAILBOX_PASS}
+Веб-почта    : https://${DOMAIN}/webmail/
+IMAP         : ${MAIL_HOSTNAME}:993 (TLS)
+SMTP         : собственный Postfix на сервере
 
 ┌────────────────────────────────────────────────────────────┐
 │ 🗄️  MYSQL / MARIADB
@@ -563,11 +735,20 @@ echo ""
 echo -e "${YELLOW}🌐 DNS ЗАПИСИ${NC}"
 echo -e "   A     @      -> ${PUBLIC_IP}"
 echo -e "   A     www    -> ${PUBLIC_IP} (если используется)"
-echo -e "   MX    @      -> ${DNS_MX_RECORD}"
-echo -e "   TXT   @ SPF  -> ${DNS_SPF_RECORD}"
-echo -e "   TXT   DKIM   -> ${DNS_DKIM_RECORD}"
-echo -e "   TXT   _dmarc -> ${DNS_DMARC_RECORD}"
-echo -e "   Добавьте MX/SPF/DKIM в DNS-панели, если они ещё не созданы."
+echo -e "   A     mail    -> ${PUBLIC_IP} (DNS only)"
+echo -e "   MX    @       -> ${DNS_MX_RECORD}"
+echo -e "   TXT   @ SPF   -> ${DNS_SPF_RECORD}"
+echo -e "   TXT   DKIM    -> ${DNS_DKIM_RECORD}"
+echo -e "   TXT   _dmarc  -> ${DNS_DMARC_RECORD}"
+echo -e "   Cloudflare: ${DNS_API_STATUS}"
+echo -e "   PTR: ${PUBLIC_IP} -> mail.freeforum24.pp.ua (настройте у хостера сервера)"
+echo -e "   MX не создаётся для исходящей почты; он нужен для входящей."
+echo ""
+echo -e "${YELLOW}✉️ ПОЧТОВЫЙ ЯЩИК${NC}"
+echo -e "   Адрес: ${MAILBOX_EMAIL}"
+echo -e "   Пароль: ${MAILBOX_PASS}"
+echo -e "   Веб-почта: https://${DOMAIN}/webmail/"
+echo -e "   IMAP TLS: ${MAIL_HOSTNAME}:993"
 echo ""
 echo -e "${YELLOW}📊 PHPMYADMIN${NC}"
 echo -e "   URL: https://${DOMAIN}/phpmyadmin"
