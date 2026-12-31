@@ -445,6 +445,7 @@ UMask 007
 Mode sv
 Canonicalization relaxed/simple
 UserID opendkim:opendkim
+PidFile /run/opendkim/opendkim.pid
 Socket inet:8891@127.0.0.1
 KeyTable file:/etc/opendkim/key.table
 SigningTable refile:/etc/opendkim/signing.table
@@ -469,6 +470,11 @@ else
     echo 'SOCKET="inet:8891@127.0.0.1"' >> /etc/default/opendkim
 fi
 
+cat > /etc/tmpfiles.d/opendkim.conf <<EOF
+d /run/opendkim 0750 opendkim opendkim -
+EOF
+systemd-tmpfiles --create /etc/tmpfiles.d/opendkim.conf
+
 postconf -e "myhostname = ${MAIL_HOSTNAME}"
 postconf -e "myorigin = ${MAIL_DOMAIN}"
 postconf -e "mydestination = ${MAIL_DOMAIN}, ${MAIL_HOSTNAME}, localhost.${MAIL_DOMAIN}, localhost"
@@ -483,6 +489,7 @@ postconf -e "inet_interfaces = all"
 postconf -e "milter_default_action = accept"
 postconf -e "non_smtpd_milters = inet:127.0.0.1:8891"
 postconf -e "smtpd_milters = inet:127.0.0.1:8891"
+install -d -o opendkim -g opendkim -m 0750 /run/opendkim
 systemctl enable --now opendkim postfix
 systemctl restart opendkim postfix
 
